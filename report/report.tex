@@ -1,0 +1,400 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{fancyvrb}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!60!black]{hyperref}
+\makeatletter\g@addto@macro{\UrlBreaks}{\UrlOrds}\makeatother % allow long URLs to wrap
+\setlength{\parskip}{0.5em}
+\setlength{\parindent}{0pt}
+\setlength{\emergencystretch}{4em}
+
+\newcommand{\repo}{\url{https://github.com/gb0x11/CS6886W-Assignment-2}}
+\input{numbers.tex}
+\input{links.tex}
+\newcommand{\FinalChoice}{\textbf{Choice of the final model.} The rule, fixed before the last group of runs, was: the highest model compression ratio among the configurations that lose at most 1 point of test accuracy. After the 15-epoch runs, the 2.95-bit allocation with 5-bit activations met it (94.67\%, 10.30$\times$) and the 2.48-bit allocation with 5-bit activations missed it by 0.04 points (94.32\%, 12.05$\times$). The second one was therefore fine-tuned once more from the baseline for 40 epochs instead of 15, with nothing else changed. It reached \textbf{\BestAcc\%} (drop of \BestDrop{} points) at \textbf{\BestRatio$\times$} and is the final model, \texttt{\BestName}. The gain of the longer schedule (0.16 points) is of the size of the epoch-to-epoch noise, so it should be read as ``about 1 point below the baseline at 12$\times$'' and not as a sharp result. Where accuracy matters more than size, the 2.95-bit model with 6-bit activations (94.94\%, 10.30$\times$) is the better choice; where activation memory matters more, 4-bit activations give 7.53$\times$ on the activations for 94.21\%.}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries CS6886W: Systems Engineering for Deep Learning}\\[4pt]
+{\Large Assignment 2: Compressing MobileNet-v2 on CIFAR-10}\\[10pt]
+{\large Gowtham B \quad (CS25M508)}\\[6pt]
+GitHub repository: \repo\\
+\wblinks
+\end{center}
+
+\section*{Summary of the required results}
+
+\begin{center}
+\begin{tabular}{p{0.52\linewidth}p{0.42\linewidth}}
+\toprule
+Required item & Result \\
+\midrule
+Accuracy of the model without any compression & \textbf{\BaselineAcc\%} test top-1 (FP32 MobileNet-v2) \\
+Accuracy of the final compressed model & \textbf{\BestAcc\%} test top-1 (drop of \BestDrop{} points) \\
+Storage overheads (scales, biases, metadata) & \BestOverheadBytes{} bytes, \BestOverheadPct\% of the compressed model (Question 2c) \\
+Best compression ratio of the model (in memory) & \textbf{\BestRatio$\times$} (\FPModelMB{} MB $\to$ \BestSizeMB{} MB) \\
+Best compression ratio of the weights (in memory) & \textbf{\BestWeightRatio$\times$} (\BestAvgWBits{} bits per weight on average) \\
+Best compression ratio of the activations & \textbf{\BestActRatio$\times$} over all feature maps of one image, \BestActPeakRatio$\times$ at the memory peak (measured as described in Question 4b) \\
+W\&B parallel-coordinates chart & Figure~\ref{fig:parallel} (\NumRuns{} compression runs) \\
+Final approximated model size after compression & \textbf{\BestSizeMB{} MB} (\BestSizeBytes{} bytes) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+All ratios refer to one and the same model, \texttt{\BestName}, the final model of this report. ``MB'' means $2^{20}$ bytes, as in the course template. Every size is an in-memory size: the compressed model is held in RAM as bit-packed integer codes and it runs inference from that form. No compression library or API is used; the quantizers, the bit-packing and the size accounting are written from scratch (\texttt{compressor/} in the repository).
+
+%=====================================================================
+\section*{Question 1: Training baseline}
+
+\subsection*{(a) Data preparation and transforms}
+
+CIFAR-10 has 50{,}000 training and 10{,}000 test images of $32\times32$ pixels. The network is trained on all 50{,}000 training images; the test set is used only to report accuracy. No early stopping and no checkpoint selection is done on the test set: the reported model is the one after the last epoch.
+
+\begin{center}
+\small
+\begin{tabular}{lll}
+\toprule
+Split & Transform (in order) & Parameters \\
+\midrule
+Train & RandomCrop & $32\times32$ crop after zero-padding 4 px per side \\
+      & RandomHorizontalFlip & $p=0.5$ \\
+      & ToTensor & uint8 $[0,255]\to$ float $[0,1]$ \\
+      & Normalize & mean $(0.4914, 0.4822, 0.4465)$, std $(0.2470, 0.2435, 0.2616)$ \\
+      & Cutout & one $16\times16$ square set to 0 (the mean after normalization) \\
+\midrule
+Test & ToTensor, Normalize & same mean and std, no augmentation \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The mean and standard deviation are the per-channel statistics of the CIFAR-10 training pixels, so the inputs have zero mean and unit variance. Random crops and flips encode the translation and mirror invariance of natural images; Cutout hides a random quarter of the image and forces the network to use several parts of the object. To avoid a data-loading bottleneck on a laptop GPU, the dataset is kept on the GPU as uint8 tensors and the transforms are applied there per mini-batch (\texttt{mbv2/data.py}), with random numbers drawn from a seeded generator.
+
+\subsection*{(b) MobileNet-v2 configuration and training strategy}
+
+\textbf{Architecture} (\texttt{mbv2/model.py}, written from scratch after the torchvision layout). MobileNet-v2 is a stack of inverted residual blocks: a $1\times1$ convolution expands the channels by a factor $t$, a $3\times3$ depthwise convolution filters them, and a $1\times1$ convolution projects back to a narrow ``linear bottleneck'' without a non-linearity. Blocks that keep resolution and width have a residual connection.
+
+\begin{center}
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Stage & Operator & Expansion $t$ & Output channels & Repeats & Stride \\
+\midrule
+Stem & $3\times3$ conv, BN, ReLU6 & & 32 & 1 & 1 \\
+1 & inverted residual & 1 & 16 & 1 & 1 \\
+2 & inverted residual & 6 & 24 & 2 & 1 \\
+3 & inverted residual & 6 & 32 & 3 & 2 \\
+4 & inverted residual & 6 & 64 & 4 & 2 \\
+5 & inverted residual & 6 & 96 & 3 & 1 \\
+6 & inverted residual & 6 & 160 & 3 & 2 \\
+7 & inverted residual & 6 & 320 & 1 & 1 \\
+Head & $1\times1$ conv, BN, ReLU6 & & 1280 & 1 & 1 \\
+     & global average pool, dropout, linear & & 10 & 1 & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{Width multiplier} 1.0 (the standard network): 2{,}236{,}682 parameters, of which 2{,}202{,}560 are convolution or linear weights in 53 layers (52 convolutions and the classifier).
+\item \textbf{CIFAR adaptation.} The ImageNet network downsamples by 32, which would reduce a $32\times32$ image to a single pixel. The stem and stage 2 therefore use stride 1 instead of 2 (the usual CIFAR variant), so the network downsamples by 8 and the last feature map is $4\times4$. Nothing else is changed.
+\item \textbf{BatchNorm} after every convolution (52 layers), default settings (momentum 0.1, $\epsilon=10^{-5}$), scale initialised to 1 and shift to 0. \textbf{ReLU6} activations, none after the projection convolutions.
+\item \textbf{Dropout} 0.2 before the classifier (the torchvision default). Convolutions are initialised with the Kaiming normal scheme (fan-out), the classifier with $\mathcal N(0, 0.01^2)$.
+\end{itemize}
+
+\textbf{Training strategy} (\texttt{train.py}).
+\begin{center}
+\small
+\begin{tabular}{ll}
+\toprule
+Setting & Value \\
+\midrule
+Optimizer & SGD with Nesterov momentum 0.9 \\
+Learning rate & peak 0.1; linear warm-up over 5 epochs, then cosine decay to 0 (per step) \\
+Epochs / batch size & \BaselineEpochs{} / 128 (390 steps per epoch, last partial batch dropped) \\
+Weight decay & $5\times10^{-4}$ on convolution and linear weights only (not on BatchNorm or biases) \\
+Label smoothing & 0.1 \\
+Other regularization & dropout 0.2, crop + flip + Cutout(16) \\
+Seed & 42 (Python, NumPy, PyTorch, shuffling, augmentation) \\
+Hardware & Apple M1 Pro (16 GB), PyTorch 2.14.1 MPS backend, about 90 s per epoch \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+SGD with Nesterov momentum and a cosine schedule is the standard recipe for CIFAR networks; the warm-up avoids instabilities of the randomly initialised BatchNorm network at learning rate 0.1. Weight decay is not applied to BatchNorm parameters and biases because shrinking them does not regularize the function and hurts small depthwise networks. Label smoothing and Cutout counter over-fitting in a long schedule.
+
+\subsection*{(c) Final test accuracy, curves and failure modes}
+
+\textbf{Final result.} After \BaselineEpochs{} epochs the full-precision MobileNet-v2 reaches a \textbf{test top-1 accuracy of \BaselineAcc\%} (test cross-entropy 0.226, 464 errors on 10{,}000 images). Its accuracy on the un-augmented training set is \BaselineTrainAcc\%. This is the model after the last epoch; the best epoch on the test set would have been \BaselineBestEpochAcc\%, but the test set was not used for selection. Training took \BaselineHours{} hours on the laptop GPU.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/baseline_curves.png}
+\caption{Loss and top-1 accuracy of the baseline per epoch, and the learning-rate schedule. The training curves are measured on the augmented mini-batches during the epoch (with label smoothing in the loss); the test curves on the test set after each epoch.}
+\label{fig:curves}
+\end{figure}
+
+\textbf{Reading the curves.} The training loss lies above the test loss and, until about epoch 165, the training accuracy lies below the test accuracy. This is not under-fitting: the training numbers are computed on cropped, flipped and Cutout images with a label-smoothed loss, the test numbers on clean images with the plain cross-entropy. The accuracy rises quickly to about 80\% in the first 25 epochs and then slowly while the learning rate is high; most of the remaining gain (from 87\% at epoch 100 to 95.4\%) comes in the second half, when the cosine schedule lowers the learning rate.
+
+\textbf{Failure modes.}
+\begin{itemize}
+\item \emph{Noisy evaluation at a high learning rate.} Between epochs 21 and 60 the test accuracy scatters with a standard deviation of 2.2 points, with a drop to 74.7\% at epoch 41 (from 84.1\% the epoch before, back to 81.9\% the epoch after). Large SGD steps move the weights faster than the BatchNorm running statistics follow. Over the last 20 epochs the standard deviation is 0.18 points. A model taken from the middle of training would therefore be unreliable; the schedule has to be run to the end.
+\item \emph{Over-fitting.} The network fits the training set almost perfectly (\BaselineTrainAcc\%) but makes 4.6\% errors on the test set, in spite of weight decay, label smoothing, dropout and Cutout. The remaining errors are a generalization limit, not an optimization limit.
+\item \emph{Cat against dog.} 109 of the 464 test errors (23\%) are cats classified as dogs (65) or dogs classified as cats (44). Cat is the worst class (89.7\%), followed by dog (93.1\%) and bird (93.9\%); all other classes are between 96.2\% and 97.6\% (Figure~\ref{fig:confusion}).
+\item \emph{Errors stay inside the super-category.} 87\% of the errors confuse an animal with another animal or a vehicle with another vehicle: automobile and truck (41 errors), ship and airplane (32). At $32\times32$ pixels these classes share shape, texture and background (sky, water, road).
+\item \emph{Confident mistakes.} The mean confidence is 0.90 on correct predictions and 0.70 on wrong ones, but 62 errors have a confidence above 0.9, which is close to the maximum that label smoothing allows. Figure~\ref{fig:failures} shows the most confident ones: unusual viewpoints and close-ups (the head of a bird taken for a cat), untypical colours (a dark green dog taken for a frog), small objects on a large background, and objects seen from above (a boat taken for a car).
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.36\linewidth}
+\includegraphics[width=\linewidth]{figures/confusion.png}
+\end{minipage}\hfill
+\begin{minipage}{0.62\linewidth}
+\includegraphics[width=\linewidth]{figures/failures.png}
+\end{minipage}
+\caption{Left: number of test errors for every pair of true and predicted class. Right: the 12 wrong test predictions with the highest confidence.}
+\label{fig:confusion}\label{fig:failures}
+\end{figure}
+
+A further failure mode showed up only during compression and is described in Question 3: the BatchNorm statistics of this network are tied to the augmented training distribution, and re-estimating them on un-augmented training images costs 2.7 points of test accuracy even without any quantization.
+
+%=====================================================================
+\section*{Question 2: Model compression implementation}
+
+\subsection*{(a) The compression method and its design choices}
+
+The method combines five parts, all implemented in \texttt{compressor/} without any library quantization, pruning or packing function.
+
+\textbf{1. Uniform quantization with a learned step} (\texttt{quantizers.py}). A $b$-bit quantizer stores an integer code per value and reconstructs a multiple of a step $s$:
+\[
+\text{code} = \mathrm{clamp}\!\left(\mathrm{round}(x/s),\, q_n,\, q_p\right), \qquad \hat x = s\cdot\text{code},
+\]
+with $(q_n, q_p) = (-2^{b-1},\, 2^{b-1}-1)$ for signed tensors and $(0,\, 2^b-1)$ for unsigned ones. The step is first set by a search that minimises the squared quantization error $\lVert x-\hat x\rVert^2$ over 60 clipping thresholds (this clips rare outliers instead of wasting levels on them, which is what makes low bit-widths usable) and is then trained together with the weights, as in Learned Step Size Quantization (LSQ). The rounding uses the straight-through estimator. The backward pass is written by hand,
+\[
+\frac{\partial \hat x}{\partial x} = \mathbf 1[q_n \le x/s \le q_p], \qquad
+\frac{\partial \hat x}{\partial s} = \begin{cases}\mathrm{round}(x/s) - x/s & q_n \le x/s \le q_p\\ q_n \text{ or } q_p & \text{otherwise,}\end{cases}
+\]
+with the step gradient scaled by $1/\sqrt{N q_p}$; it stores two small tensors per quantizer instead of the five or six of an equivalent chain of autograd operations, which matters on a 16 GB machine.
+
+\textbf{2. Weights: signed, one step per output channel.} The channels of a depthwise convolution differ in range by orders of magnitude, so a single step per layer (as in the course template) destroys MobileNets below 8 bits. Each output channel therefore has its own step. This costs one number per channel, which the BatchNorm folding below makes free.
+
+\textbf{3. Activations: every tensor that is kept in memory between two layers is quantized.} Outputs of ReLU6 layers are non-negative and use unsigned codes, with the clipping range learned (it starts at or below 6). The outputs of the linear projection convolutions and the residual sums take both signs and use signed codes. The input image is not quantized further: CIFAR-10 pixels are 8-bit integers, so the normalised input is exactly representable by its uint8 codes, and the compressed model takes raw uint8 images. The 10 logits stay in full precision.
+
+\textbf{4. Configurable, mixed precision} (\texttt{config.py}, \texttt{sensitivity.py}). The bit-width is a parameter of every tensor. The command line exposes a global weight and activation bit-width (the template's \texttt{--weight\_quant\_bits} and \texttt{--activation\_quant\_bits}), separate bit-widths for the stem, the depthwise layers, the classifier and the linear activations, and a per-layer table. That table can be produced automatically by a \emph{sensitivity-guided allocator}: for every layer and every candidate bit-width (2, 3, 4, 5, 6, 8) it quantizes only that layer, re-estimates the BatchNorm statistics (so that only damage which a free correction cannot undo is counted) and measures the KL divergence between the full-precision and the perturbed predictions on 2{,}000 training images; then, starting from 8 bits everywhere, it repeatedly lowers the bit-width of the layer where this costs the least divergence per bit of memory saved, until a requested average bit-width is reached. Layers differ in size by a factor of 470 (864 weights in the stem, 409{,}600 in the head), so the same bit-width everywhere wastes memory: large redundant layers can go to 2 bits while small sensitive ones keep 6 to 8.
+
+\textbf{5. Accuracy recovery by quantization-aware fine-tuning with distillation} (\texttt{compress.py}). Calibration alone is already post-training quantization (PTQ): the weight steps come from the MSE search, the activation steps from one batch of 256 training images, and the BatchNorm running statistics are then re-estimated under quantization on 2{,}048 augmented training images, without any gradient step. Starting from this state, the quantized network is fine-tuned for a few epochs with quantization in the forward pass (QAT). The loss is $0.3\,\mathrm{CE}(y) + 0.7\,T^2\,\mathrm{KL}(\text{teacher}\,\Vert\,\text{student})$ with temperature $T=4$, where the teacher is the full-precision baseline: the compressed network is asked to reproduce the function it replaces. SGD with Nesterov momentum, learning rate 0.004 with one warm-up epoch and cosine decay, weight decay $10^{-4}$ on the weights (none on the steps), no dropout, the same augmentation as the baseline.
+
+\textbf{The in-memory format} (\texttt{packing.py}, \texttt{packed.py}). The final model is exported to a \texttt{PackedMobileNetV2}: the integer weight codes of every layer are bit-packed into a byte buffer, so $n$ codes of $b$ bits occupy exactly $\lceil nb/8\rceil$ bytes for any $b$ from 1 to 16 (two 4-bit weights per byte, eight 3-bit weights in three bytes). This is fixed-width packing with shifts and masks, not entropy coding: any weight can be read at a fixed offset, and the buffer is the form in which the model sits in RAM, not just a smaller file. The packed model runs inference directly from this state. PyTorch has no convolution kernels for sub-byte integers, so each layer's codes are expanded to a temporary float tensor while that layer executes and released afterwards; what persists is only the packed state. All accuracies of compressed models in this report are measured on the packed model itself.
+
+\textbf{Why these choices.} (i) Quantization, unlike unstructured pruning or weight clustering, reduces the size of weights \emph{and} activations with one mechanism and maps to integer hardware. (ii) Per-channel steps and learned clipping address the two known weaknesses of MobileNets under quantization: uneven depthwise channel ranges and the narrow linear bottlenecks. (iii) Mixed precision spends bits where they matter. (iv) Distillation uses the baseline as a free, noise-free target. (v) Everything that is not a weight code is counted explicitly (Question 2c), so the reported ratios are not optimistic.
+
+\subsection*{(b) How the compression is applied to MobileNet-v2}
+
+\textbf{All 53 weight layers are compressed}; there is no layer left in FP32. Table~\ref{tab:layers} gives the bit-widths of the final model by layer type and Figure~\ref{fig:bits} per layer.
+
+\begin{table}[H]
+\centering
+\small
+\resizebox{\linewidth}{!}{\input{tables/layers.tex}}
+\caption{Compression of the final model \texttt{\BestName} by layer type. Overhead bytes are the per-channel scales and biases and 16 bytes of metadata per layer.}
+\label{tab:layers}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/bit_allocation.png}
+\caption{Bit-width (top) and size (bottom, log scale) of the 53 weight tensors of the final model.}
+\label{fig:bits}
+\end{figure}
+
+\IfFileExists{figures/sensitivity.png}{%
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/sensitivity.png}
+\caption{Measured sensitivity of every layer to weight quantization, the input of the bit allocator.}
+\label{fig:sens}
+\end{figure}}{}
+
+\textbf{BatchNorm is folded away.} During fine-tuning each convolution is followed by its BatchNorm, which keeps training stable. At export, with weights $W = s_c\cdot\text{code}$ ($s_c$ the learned step of output channel $c$),
+\[
+\mathrm{BN}(\mathrm{conv}(x, W))_c = \mathrm{conv}(x, \text{code})_c \cdot \underbrace{\frac{s_c\,\gamma_c}{\sqrt{\sigma_c^2+\epsilon}}}_{\text{scale}_c} \;+\; \underbrace{\beta_c - \frac{\mu_c\,\gamma_c}{\sqrt{\sigma_c^2+\epsilon}}}_{\text{bias}_c},
+\]
+so the four BatchNorm vectors and the quantizer step collapse into one scale and one bias per channel, and the integer codes are exactly the ones that were trained. All 52 BatchNorm layers disappear from the compressed model.
+
+\textbf{Exceptions and special cases.}
+\begin{itemize}
+\item \emph{Input image:} kept as its native 8-bit pixels (lossless), not reduced to the activation bit-width.
+\item \emph{Logits:} the 10 outputs stay in FP32 (40 bytes).
+\item \emph{Sensitive, small tensors:} in the final model the stem (864 weights) and the classifier (12{,}800 weights) keep 8-bit weights, and the linear-bottleneck outputs, residual sums and the pooled feature vector are stored with \BestALinBits{} bits while the ReLU6 feature maps use \BestABits. These tensors are \SmallWeightPct\% of the weights and \LinActPct\% of the activation memory, and the network is far more sensitive to them than to the rest (Question 3).
+\item \emph{Scales and biases} are stored in FP16 rather than quantized to a few bits.
+\item \emph{Residual connections:} the sum of a block input and the block output is a new stored tensor and gets its own quantizer.
+\item \emph{Dropout} is an identity at inference and has no parameters.
+\end{itemize}
+
+\subsection*{(c) Storage overheads}
+
+Besides the weight codes, the compressed model has to keep the following in memory. All of it is included in every model size and model compression ratio of this report.
+
+\begin{table}[H]
+\centering
+\small
+\resizebox{\linewidth}{!}{\input{tables/overheads.tex}}
+\caption{In-memory size of the final model \texttt{\BestName}, split into weight codes and overheads.}
+\label{tab:overheads}
+\end{table}
+
+\begin{itemize}
+\item \textbf{Per-channel scale and bias}: one FP16 number each for the 17{,}056 convolution output channels and the 10 classifier outputs. This is the dominant overhead. It replaces the four FP32 BatchNorm vectors per channel of the baseline (which are counted in the FP32 model size, since they are needed at inference).
+\item \textbf{Activation quantizer parameters}: one FP32 step plus bit-width and sign per quantizer, counted as 8 bytes each.
+\item \textbf{Layer metadata}: bit-width, sign and tensor shape, counted as 16 bytes per layer, and the input mean and standard deviation (24 bytes).
+\item \textbf{Byte padding}: each layer is packed separately, so each one is rounded up to a whole byte (at most 53 bytes in total; included in the weight-code bytes).
+\end{itemize}
+The sizes are obtained by adding up the bytes of the actual buffers of the packed model (\texttt{PackedMobileNetV2.size\_report}); unit tests check them against hand counts. The FP32 reference is measured the same way from the tensors of the uncompressed model: 2{,}236{,}682 parameters and 34{,}164 BatchNorm buffer values, \FPModelBytes{} bytes.
+
+%=====================================================================
+\section*{Question 3: Compression results}
+
+\subsection*{(a) Compression at different levels}
+
+\NumRuns{} compression configurations were run, all from the same baseline and with seed 42 (Table~\ref{tab:sweep}). They form six groups, each of which answers one question.
+\begin{enumerate}
+\item \emph{Post-training quantization at the same bit-width everywhere} (6 runs, no training): what does compression cost for free?
+\item \emph{Quantization-aware fine-tuning at the same bit-width everywhere} (2 runs): how much does fine-tuning recover?
+\item \emph{The same, with the sensitive tensors protected} (4 runs): stem and classifier weights and the linear activations at 8 bits.
+\item \emph{Mixed precision} (4 runs): the allocator of Question 2(a) chooses one bit-width per layer for a target average of 3.0, 2.5 and 2.2 bits per weight.
+\item \emph{Activation bit-width} (4 runs): the two best weight allocations with 4, 5 and 6-bit ReLU6 feature maps and the linear activations lowered from 8 to 6 bits.
+\item \emph{The final model} (1 run): the selected configuration fine-tuned for longer.
+\end{enumerate}
+Every fine-tuning run in groups 2 to 5 uses the same recipe (15 epochs, about 40 minutes on the M1 Pro), so the runs differ only in their bit-widths.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\resizebox{\linewidth}{!}{\input{tables/sweep.tex}}
+\caption{All compression runs. ``W bits'' is the average number of bits per weight actually stored; ``A bits'' are the bit-widths of the ReLU6 feature maps and of the linear tensors; sizes and ratios are in-memory and include all overheads; accuracy is the test accuracy of the packed model. The final model is in bold.}
+\label{tab:sweep}
+\end{table}
+
+\subsection*{(b) Accuracy comparison and W\&B parallel-coordinates chart}
+
+\begin{figure}[H]
+\centering
+\IfFileExists{figures/wandb/parallel_coordinates.png}{\includegraphics[width=\linewidth]{figures/wandb/parallel_coordinates.png}}{\fbox{W\&B chart pending}}
+\caption{W\&B parallel-coordinates chart of the \NumRuns{} compression runs (rendered by W\&B from the logged runs): activation bits, average weight bits, model compression ratio, model size in MB and test accuracy of the compressed model.}
+\label{fig:parallel}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/tradeoff.png}
+\caption{Test accuracy against model compression ratio for all runs. The dashed line is the FP32 baseline; the circled point is the final model.}
+\label{fig:tradeoff}
+\end{figure}
+
+\textbf{What the comparison shows.}
+\begin{itemize}
+\item \emph{Eight bits are free, four bits are not.} Without any training, 8-bit weights and activations lose 0.06 points at 4.00$\times$, and 4-bit weights with 8-bit activations lose 0.34 points at 7.76$\times$. Activations are the harder part: 4-bit activations alone cost 1.88 points, 4 bits for both cost 4.25, and at 3 bits the network collapses to 64.05\%.
+\item \emph{Fine-tuning recovers a part of the loss.} With the same bit-width everywhere it lifts the 4-bit model from 91.11\% to 92.80\% and the 3-bit model from 64.05\% to 80.87\%.
+\item \emph{A few small tensors carry most of the damage.} Keeping the stem and classifier weights and the linear activations at 8 bits adds 0.006 MB and raises the 4-bit model from 92.80\% to 94.14\% and the 3-bit model from 80.87\% to 89.81\%. The linear bottlenecks are the narrowest tensors of MobileNet-v2 and have no non-linearity to hide quantization noise, which is the reason usually given for their sensitivity; the measurement agrees with it.
+\item \emph{Mixed precision beats one bit-width for all layers.} At the same size as uniform 3-bit weights (93.17\%, 10.05$\times$) the allocator reaches 94.13\% at 10.30$\times$, that is, the accuracy of the uniform 4-bit model (94.14\%, 7.71$\times$) at three quarters of its size. At 2.48 bits per weight it reaches 93.67\% at 12.05$\times$. Near 2 bits per weight the allocation still helps (90.53\% against 88.01\% for uniform 2-bit weights) but nearly every layer is then at the minimum bit-width and the accuracy falls quickly.
+\item \emph{Activation bits trade activation memory for accuracy, at no cost in model size.} Lowering the linear activations from 8 to 6 bits changes nothing (94.13\% and 94.21\%). For the ReLU6 feature maps, 3 bits are too few (90.79\%), and each further bit gives a smaller gain: 94.21\%, 94.67\% and 94.94\% for 4, 5 and 6 bits, while the activation compression ratio goes from 7.53$\times$ to 6.24$\times$ and 5.33$\times$.
+\end{itemize}
+
+\FinalChoice
+
+\textbf{Two things that did not work}, kept in the repository as ablations. (i) Re-estimating the BatchNorm statistics on \emph{un-augmented} training images, as is common, costs 2.6 points even at 8 bits (92.68\% instead of 95.30\%; \texttt{results/ablation\_bn\_clean\_images}). The baseline was trained with random crops and Cutout on every image, and its BatchNorm statistics describe that distribution; the full-precision network itself loses the same amount when its statistics are replaced by clean-image ones. All runs above re-estimate on augmented batches. (ii) A fine-tuning learning rate of 0.01 was too high: the training accuracy stopped improving and the test accuracy became noisy (92.49\% for uniform 4-bit, against 92.80\% with 0.004; \texttt{results/ablation\_qat\_lr0.01}).
+
+\textbf{Limits of these numbers.} Every configuration was run once, with one seed. The test accuracy moves by about $\pm0.15$ points from epoch to epoch at the end of fine-tuning, so differences of that size between two runs are not meaningful. The configurations were also compared on the test set itself, because no separate validation split was held out, so the accuracy of the selected model is a slightly optimistic estimate. The reported accuracy of each run is that of its last epoch, not of its best epoch.
+
+%=====================================================================
+\section*{Question 4: Compression analysis}
+
+All numbers in this section are for the final model \texttt{\BestName}.
+
+\subsection*{(a) Compression ratio of the weights}
+
+The \FPWeightBytes{} bytes of the 2{,}202{,}560 convolution and linear weights in FP32 become \BestWeightBytes{} bytes of bit-packed codes:
+\[
+\text{weight compression ratio} = \frac{\FPWeightBytes}{\BestWeightBytes} = \textbf{\BestWeightRatio}\times,
+\]
+that is, \BestAvgWBits{} bits per weight on average.
+The bit-width differs per layer (Figure~\ref{fig:bits}): from \BestMinWBits{} bits in \BestTwoBitLayers{} large $1\times1$ convolutions to \BestMaxWBits{} bits in the stem, the first depthwise layer and the classifier. The number is measured as the length of the packed byte buffers of the model in memory, so it includes the padding of each layer to a whole byte. It does not include the scales and biases; those are overheads and enter the model compression ratio, which is therefore lower (\BestRatio$\times$). Across all runs the highest weight ratio is \MaxWeightRatio$\times$ (uniform 2-bit weights), at an accuracy of 88.01\%, which is not a usable model.
+
+\subsection*{(b) Compression ratio of the activations}
+
+\textbf{How it is measured.} One test image is passed through the packed model in a mode in which every tensor that has to be kept between two layers is stored as bit-packed integer codes, with the same packing routine as the weights (\texttt{ActivationTracer} in \texttt{compressor/tracer.py}). The byte lengths of all those buffers are added up and compared with the bytes of the same tensors in FP32, which are counted independently with forward hooks on the uncompressed model. The count covers all 65 tensors of the forward pass: the input image, the output of every convolution (after ReLU6 where there is one), every residual sum, the pooled feature vector and the logits.
+\[
+\text{activation compression ratio} = \frac{\BestActFPHookBytes \text{ bytes (FP32)}}{\BestActMeasuredBytes \text{ bytes (packed)}} = \textbf{\BestActRatio}\times
+\]
+(\FPActMB{} MB $\to$ \BestActMB{} MB per image, \BestAvgABits{} bits per element on average). A second number matters for a device: the largest amount of activation memory alive at one time (the input and output of a layer, plus the block input when a residual connection is pending). It falls from \FPActPeakMB{} MB to \BestActPeakMB{} MB, a ratio of \BestActPeakRatio$\times$.
+
+Table~\ref{tab:acts} shows where the memory is. The ReLU6 feature maps of the expanded layers dominate, so their bit-width (\BestABits) sets the ratio; the linear tensors are \LinActPct\% of the FP32 memory and can afford one bit more. The input stays at its native 8 bits and the logits in FP32. Across all runs the highest activation ratio is \MaxActRatio$\times$ (3-bit activations everywhere), at an accuracy that is not usable.
+
+One qualification: PyTorch has no integer convolution for sub-byte codes, so while a layer executes its input is expanded to floating point. The ratio describes the tensors as they are stored between layers, which is what an integer runtime would hold; it is not the peak memory of this PyTorch process.
+
+\begin{table}[H]
+\centering
+\small
+\resizebox{\linewidth}{!}{\input{tables/activations.tex}}
+\caption{Activation tensors of one forward pass of one image, by type.}
+\label{tab:acts}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/activation_memory.png}
+\caption{Size of every activation tensor for one image, uncompressed and compressed.}
+\label{fig:acts}
+\end{figure}
+
+\subsection*{(v) Final approximated model size after compression}
+
+\[
+\text{final model size} = \textbf{\BestSizeMB{} MB} \;(\BestSizeBytes \text{ bytes}), \qquad
+\text{model ratio} = \frac{\FPModelBytes}{\BestSizeBytes} = \textbf{\BestRatio}\times .
+\]
+This is the sum of the buffers that the packed model holds in memory (Table~\ref{tab:overheads}): \BestWeightBytes{} bytes of weight codes and \BestOverheadBytes{} bytes of overheads (\BestOverheadPct\% of the model). The reference is the FP32 model with its BatchNorm buffers, \FPModelMB{} MB. The saved file \texttt{checkpoints/compressed/best.pt} is \BestCkptMB{} MB; it is slightly larger than the in-memory size because of the container format of \texttt{torch.save}, and no file-level compression is applied or counted. The model reaches \BestAcc\% test accuracy, \BestDrop{} points below the baseline, and the numbers can be reproduced with \texttt{python test.py --checkpoint checkpoints/compressed/best.pt}.
+
+%=====================================================================
+\section*{Question 5: Reproducibility and repository}
+
+\textbf{(a) Code structure.} Training, evaluation and compression are separate:
+\begin{center}
+\footnotesize
+\begin{tabular}{ll}
+\toprule
+File & Responsibility \\
+\midrule
+\texttt{mbv2/model.py}, \texttt{data.py}, \texttt{engine.py} & MobileNet-v2, CIFAR-10 pipeline, train / evaluate loops \\
+\texttt{train.py} & baseline training (resumable) \\
+\texttt{compress.py} & one compression run: calibration, PTQ or QAT, export, measurement \\
+\texttt{test.py} & evaluation of the baseline and of a compressed model (template interface) \\
+\texttt{run\_sweep.py} & the sweep of Question 3 \\
+\texttt{compressor/quantizers.py} & learned-step uniform quantizer, hand-written gradients \\
+\texttt{compressor/qmodel.py} & MobileNet-v2 with quantizers (training-time view) \\
+\texttt{compressor/sensitivity.py} & per-layer sensitivity and mixed-precision bit allocation \\
+\texttt{compressor/packing.py}, \texttt{packed.py} & bit-packing; the packed in-memory model and its export \\
+\texttt{compressor/size.py}, \texttt{tracer.py} & model-size and activation-memory accounting \\
+\texttt{tests/test\_compression.py} & 44 unit tests of all of the above \\
+\texttt{scripts/} & figures, tables, failure analysis, W\&B report \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{(b) README.} The README gives the exact commands, the environment (macOS, Apple M1 Pro, Python 3.14.3, torch 2.14.1, torchvision 0.29.1, wandb 0.31.0; all pinned in \texttt{requirements.txt}) and the seed configuration (seed 42 for Python, NumPy, PyTorch, shuffling, augmentation and calibration subsets).
+
+\textbf{(c) Repository:} \repo. It contains the trained baseline (\path{checkpoints/baseline.pt}) and the final compressed model (\path{checkpoints/compressed/best.pt}). The main commands are
+\begin{Verbatim}[frame=single,fontsize=\footnotesize]
+python train.py                                                  # baseline (Question 1)
+python test.py --weight_quant_bits 8 --activation_quant_bits 8   # template command (PTQ)
+python run_sweep.py                                              # all runs (Question 3)
+python test.py --checkpoint checkpoints/compressed/best.pt       # final compressed model
+python -m pytest tests -q                                        # unit tests
+\end{Verbatim}
+
+\end{document}
