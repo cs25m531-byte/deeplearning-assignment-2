@@ -1,6 +1,6 @@
 # CS6886W Assignment 2: Compressing MobileNet-v2 on CIFAR-10
 
-**Gowtham B (CS25M508)**, CS6886W Systems Engineering for Deep Learning, IIT Madras
+**Ramesh (CS25M531)**, CS6886W Systems Engineering for Deep Learning, IIT Madras
 
 MobileNet-v2 is trained on CIFAR-10 and then compressed with a quantization
 method written from scratch: learned-step uniform quantizers for weights and
